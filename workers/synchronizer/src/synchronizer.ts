@@ -1,6 +1,7 @@
 import { DurableObject } from 'cloudflare:workers'
 import { CLOSE_REASONS, type Env, type SessionState, type SessionMetrics, createEmptyMetrics, recordLatency } from './types'
 import { SnapshotStorage } from './storage'
+import { RoomStore } from './room-store'
 import { now, generateTimeline, after, advanceTime, getRawTime, getScaledTime } from './time'
 import { TALLY_INTERVAL, MAX_TALLY_AGE, MAX_COMPLETED_TALLIES } from './tally'
 import { USERS_INTERVAL, INITIAL_SEQ } from './users'
@@ -57,6 +58,8 @@ const DISCONNECT_THRESHOLD_MS = 60000 // Disconnect client if unresponsive
 export class Synchronizer extends DurableObject<Env> {
   private state: SessionState | null = null
   private storage: SnapshotStorage | null = null
+  /** The room as kept in this object's storage: settings, and the messages in chunks (room-store.ts). */
+  private room: RoomStore
   private lastSnapshotPrune = 0
   private pendingSnapshot: { clientId: string; time: number } | null = null
   private sessionName: string | null = null // Logical session name (from URL path)
@@ -73,6 +76,7 @@ export class Synchronizer extends DurableObject<Env> {
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env)
+    this.room = new RoomStore(ctx.storage as never)
 
     // Restore state on wake from hibernation
     this.ctx.blockConcurrencyWhile(async () => {
@@ -97,7 +101,7 @@ export class Synchronizer extends DurableObject<Env> {
       // Restore DO's actual location (detected via cdn-cgi/trace)
       this.doColo = (await this.ctx.storage.get<string>('doColo')) || null
 
-      const stored = await this.ctx.storage.get<SessionState>('state')
+      const stored = await this.room.load()
       if (stored) {
         this.state = stored
 
@@ -452,7 +456,7 @@ export class Synchronizer extends DurableObject<Env> {
         appId, // Store appId for persistent data (matches original reflector)
         persistentId, // Store persistentId for persistent data (matches original reflector)
       }
-      await this.ctx.storage.put('state', this.state)
+      await this.room.save(this.state)
       if (this.env.SNAPSHOTS) this.storage = new SnapshotStorage(this.env.SNAPSHOTS, this.sessionId)
     } else {
       // Update tove/flags from joining client if not set (migration for old sessions)
@@ -629,7 +633,7 @@ export class Synchronizer extends DurableObject<Env> {
 
     // Persist corrections to prevent repeated issues
     if (stateWasCorrected) {
-      this.ctx.storage.put('state', this.state)
+      this.saveLater()
     }
 
     // Send SYNC response (official Croquet protocol format)
@@ -786,7 +790,7 @@ export class Synchronizer extends DurableObject<Env> {
     }
 
     // Persist state - await to ensure it completes before hibernation
-    await this.ctx.storage.put('state', this.state)
+    await this.room.save(this.state)
     console.log(`[${this.sessionId}] USERS event persisted: seq=${this.state.seq}, buffer size=${this.state.messages.length}`)
   }
 
@@ -962,7 +966,7 @@ export class Synchronizer extends DurableObject<Env> {
 
     // CRITICAL: Await storage write to ensure message persists before hibernation
     // This prevents message loss if DO hibernates immediately after sending
-    await this.ctx.storage.put('state', this.state)
+    await this.room.save(this.state, { quiet: true })
     console.log(`[${this.sessionId}] Message persisted: seq=${this.state.seq}, buffer size=${this.state.messages.length}`)
   }
 
@@ -1009,7 +1013,13 @@ export class Synchronizer extends DurableObject<Env> {
     }
 
     // Persist updated config
-    this.ctx.storage.put('state', this.state)
+    this.saveLater()
+  }
+
+  /** Writes the room without waiting for it (where the call never waited for its write). */
+  private saveLater(): void {
+    if (!this.state) return
+    this.room.save(this.state).catch((err) => console.error(`[${this.sessionId}] Storage write failed:`, err))
   }
 
   /** Purge buffered messages up to the given snapshot seq (matches original reflector) */
@@ -1085,7 +1095,7 @@ export class Synchronizer extends DurableObject<Env> {
           this.state.snapshotHistory = this.state.snapshotHistory.slice(-20)
         }
 
-        await this.ctx.storage.put('state', this.state)
+        await this.room.save(this.state)
 
         console.log(`[${this.sessionId}] Snapshot saved: time=${snapshotTime}, seq=${snapshotSeq}, size=${data.byteLength}`)
       } catch (err) {
@@ -1149,7 +1159,7 @@ export class Synchronizer extends DurableObject<Env> {
         this.state.snapshotHistory = this.state.snapshotHistory.slice(-20)
       }
 
-      await this.ctx.storage.put('state', this.state)
+      await this.room.save(this.state)
 
       console.log(
         `[${this.sessionId}] Snapshot recorded: time=${snapshotTime}, seq=${snapshotSeq}, size=${size}, messages remaining=${this.state.messages.length}`
@@ -1232,7 +1242,7 @@ export class Synchronizer extends DurableObject<Env> {
     // Check if all votes collected
     if (--tally.expecting === 0) this.completeTally(tuttiKey)
 
-    this.ctx.storage.put('state', this.state)
+    this.saveLater()
   }
 
   /**
@@ -1326,7 +1336,7 @@ export class Synchronizer extends DurableObject<Env> {
       this.completeTally(tuttiKey)
     }
 
-    if (timedOutKeys.length > 0) this.ctx.storage.put('state', this.state)
+    if (timedOutKeys.length > 0) this.saveLater()
   }
 
   /**
@@ -1534,7 +1544,7 @@ export class Synchronizer extends DurableObject<Env> {
           // Persist state periodically (~every 5 seconds)
           // In-memory state is authoritative; storage is for recovery after eviction
           if (time - storedTime > 5000) {
-            await this.ctx.storage.put('state', this.state)
+            await this.room.save(this.state)
           }
         }
       }

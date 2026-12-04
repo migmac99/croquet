@@ -46,6 +46,8 @@ export interface Room {
   restart(opts?: { dropSockets?: boolean }): Promise<void>
   state(): any
   putFails: boolean
+  /** Write units the room's storage was billed for so far: a value's 4 KB units, a key deleted one. */
+  writeUnits: number
   /** How long each read of the snapshot bucket takes, ms (0: no bucket). */
   bucketMs: number
 }
@@ -54,7 +56,7 @@ let ids = 0
 export async function makeRoom(env: Record<string, unknown> = {}): Promise<Room> {
   const stored = new Map<string, any>()
   const sockets: FakeSocket[] = []
-  const room: any = { sockets, stored, snapshots: new Map(), putFails: false, bucketMs: Number(env.bucketMs ?? 0) }
+  const room: any = { sockets, stored, snapshots: new Map(), putFails: false, writeUnits: 0, bucketMs: Number(env.bucketMs ?? 0) }
   const ctx = {
     blockConcurrencyWhile: (fn: () => Promise<void>) => fn(),
     storage: {
@@ -62,7 +64,17 @@ export async function makeRoom(env: Record<string, unknown> = {}): Promise<Room>
       put: async (k: string, v: unknown) => {
         if (room.putFails) throw new Error('storage put failed')
         stored.set(k, JSON.stringify(v))
+        room.writeUnits += Math.max(1, Math.ceil(stored.get(k).length / 4096))
       },
+      delete: async (keys: string[]) => {
+        if (room.putFails) throw new Error('storage delete failed')
+        let n = 0
+        for (const k of keys) if (stored.delete(k)) n++
+        room.writeUnits += keys.length
+        return n
+      },
+      list: async ({ prefix }: { prefix: string }) =>
+        new Map([...stored.entries()].filter(([k]) => k.startsWith(prefix)).sort(([a], [b]) => (a < b ? -1 : 1)).map(([k, v]) => [k, JSON.parse(v)])),
       setAlarm: async () => {},
       deleteAlarm: async () => {},
     },
