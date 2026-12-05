@@ -73,6 +73,8 @@ export class Synchronizer extends DurableObject<Env> {
   private metrics: SessionMetrics = createEmptyMetrics() // Prometheus-compatible metrics (matches original reflector)
   private tickInterval: ReturnType<typeof setInterval> | null = null // In-memory tick loop (replaces alarm-based ticking)
   private ticking = false // Guard against overlapping tick executions
+  /** Connections this object let go or saw close (backs up the attachment's `gone`, which a closed socket may refuse). */
+  private letGoOf = new WeakSet<WebSocket>()
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env)
@@ -82,7 +84,7 @@ export class Synchronizer extends DurableObject<Env> {
     this.ctx.blockConcurrencyWhile(async () => {
       await this.hydrate()
       // If clients are connected (DO was evicted and reconstituted), restart tick loop
-      if (this.state && this.ctx.getWebSockets().length > 0) {
+      if (this.state && this.here().length > 0) {
         this.startTickLoop()
       }
     })
@@ -161,10 +163,12 @@ export class Synchronizer extends DurableObject<Env> {
 
     // Health check (basic)
     if (internal === '/health') {
-      const sockets = this.ctx.getWebSockets()
+      const sockets = this.here()
       return Response.json({
         status: 'ok',
         clients: sockets.length,
+        // what the runtime lists, connections let go but not yet closed by their peer included
+        listed: this.ctx.getWebSockets().length,
         hibernatable: true,
         colo: this.colo,
         doColo: this.doColo,
@@ -202,7 +206,7 @@ export class Synchronizer extends DurableObject<Env> {
 
     // Manual snapshot request (POST /requ) - sends REQU to all connected clients
     if (internal === '/requ' && request.method === 'POST') {
-      const sockets = this.ctx.getWebSockets()
+      const sockets = this.here()
       if (sockets.length === 0) {
         return Response.json({ error: 'No clients connected' }, { status: 404 })
       }
@@ -236,7 +240,7 @@ export class Synchronizer extends DurableObject<Env> {
 
     // Check session capacity
     const maxClients = Number(this.env.MAX_CLIENTS_PER_SESSION) || 100
-    const currentClients = this.ctx.getWebSockets().length
+    const currentClients = this.here().length
     if (currentClients >= maxClients) return new Response('Session full', { status: 503 })
 
     // Create WebSocket pair
@@ -286,13 +290,15 @@ export class Synchronizer extends DurableObject<Env> {
       console.error('No attachment found for WebSocket')
       return
     }
+    // A connection let go has left the room: a frozen peer that wakes before it reads our close is not in it any more.
+    if (attachment.gone || this.letGoOf.has(ws)) return
 
     attachment.lastSeen = Date.now()
     ws.serializeAttachment(attachment)
 
     // Safety net: ensure the tick loop is running whenever we receive a message.
     // The interval can be lost if the DO was evicted and reconstituted.
-    if (!this.tickInterval && this.ctx.getWebSockets().length > 0 && this.state) {
+    if (!this.tickInterval && this.here().length > 0 && this.state) {
       console.warn(`[${this.sessionId}] Tick loop not running — restarting from webSocketMessage`)
       this.startTickLoop()
     }
@@ -316,11 +322,21 @@ export class Synchronizer extends DurableObject<Env> {
 
     console.log(`[${this.sessionId}] Client disconnected: ${clientId} (${code}: ${reason})`)
 
+    // Let go before (`letGo`): it left the room then, and the room was looked at then.
+    if (attachment?.gone || this.letGoOf.has(ws)) return
+    this.letGoOf.add(ws)
+
     // Queue users left event only if client was ACTIVE (had received SYNC)
     // Original reflector: announceUserLeft checks client.active !== true and returns early
     if (attachment?.active && userId) this.queueUserLeave(userId)
 
-    // Check if session is now empty
+    // The runtime still lists the connection whose close this is: whether anyone is left is asked without it.
+    this.afterLeaving(ws)
+
+    // Where the runtime lists nobody. In workerd it lists the closing connection here, so this has never run there: the
+    // room's emptying is `afterLeaving`'s (the tick loop stops; the safety alarm marks the session inactive). Kept as it
+    // is: the message buffer it backs up to R2 is read back by the next join whenever there is no R2 snapshot, which
+    // would hand that joiner the buffer as it was here, not as the room went on.
     const remaining = this.ctx.getWebSockets().length
     if (remaining === 0) {
       // Stop the tick loop — no one to send ticks to
@@ -344,11 +360,65 @@ export class Synchronizer extends DurableObject<Env> {
 
       const timeoutMs = Number(this.env.SESSION_TIMEOUT_MS) || 300000
       await this.ctx.storage.setAlarm(Date.now() + timeoutMs)
-    } else if (this.trackedInKV) {
-      // Update session tracking when clients leave (but session still has clients)
-      const activeCount = this.ctx.getWebSockets().filter((s) => (s.deserializeAttachment() as WSAttachment)?.active).length
-      this.updateSessionTracking(activeCount)
     }
+  }
+
+  /**
+   * After a connection left the room: stops the ticks once nobody is here (as before, the safety alarm then marks the
+   * session inactive), else tells the session tracker how many are. Returns who is here.
+   */
+  private afterLeaving(except?: WebSocket): WebSocket[] {
+    const here = this.here(except)
+    if (here.length === 0) {
+      this.stopTickLoop()
+      console.log(
+        `[${this.sessionId}] Nobody is here - ${this.state?.messages.length ?? 0} messages buffered, snapshot=${this.state?.snapshotUrl ? 'yes' : 'none'}`
+      )
+    } else if (this.trackedInKV) {
+      this.updateSessionTracking(here.filter((s) => (s.deserializeAttachment() as WSAttachment)?.active).length)
+    }
+    return here
+  }
+
+  /**
+   * The connections in the room: what the runtime lists, but a connection let go (`letGo`) or closing. After `close()`
+   * the runtime goes on listing a connection until its peer answers the close, which a frozen peer never does (it stays
+   * until the object restarts); and it lists the connection whose close `webSocketClose` is handling.
+   */
+  private here(except?: WebSocket): WebSocket[] {
+    return this.ctx.getWebSockets().filter((s) => {
+      if (s === except || this.letGoOf.has(s)) return false
+      if (s.readyState === WebSocket.CLOSING || s.readyState === WebSocket.CLOSED) return false
+      return (s.deserializeAttachment() as WSAttachment | null)?.gone !== true
+    })
+  }
+
+  /**
+   * Lets a connection go: it stopped answering, a send to it failed, or it errored. It leaves the room now, as one whose
+   * peer closed it does (a who-is-here message says so, the room empties if it was the last), whatever the runtime goes
+   * on listing. Before, a frozen peer stayed: sent to and failing twenty times a second, counted in every who-is-here
+   * message, its player never leaving anyone's model, and the room ticking for nobody after everyone else had gone.
+   */
+  private letGo(ws: WebSocket, code: number, reason: string): void {
+    if (this.letGoOf.has(ws)) return
+    const att = ws.deserializeAttachment() as WSAttachment | null
+    if (att?.gone) return
+    this.letGoOf.add(ws)
+    if (att) {
+      try {
+        ws.serializeAttachment({ ...att, gone: true, active: false })
+      } catch {
+        /* closed already: `letGoOf` and its state say it */
+      }
+    }
+    try {
+      ws.close(code, reason)
+    } catch {
+      /* already closing */
+    }
+    console.log(`[${this.sessionId}] Let go of ${att?.clientId ?? 'unknown'} (${code}: ${reason})`)
+    if (att?.active && att.userId) this.queueUserLeave(att.userId)
+    this.afterLeaving()
   }
 
   /**
@@ -357,6 +427,7 @@ export class Synchronizer extends DurableObject<Env> {
   async webSocketError(ws: WebSocket, error: unknown): Promise<void> {
     const attachment = ws.deserializeAttachment() as WSAttachment | null
     console.error(`[${this.sessionId}] WebSocket error for ${attachment?.clientId}:`, error)
+    this.letGo(ws, 1011, 'error')
   }
 
   /**
@@ -418,8 +489,7 @@ export class Synchronizer extends DurableObject<Env> {
     // - No state exists (never had a session), OR
     // - State exists but no other clients are currently joined
     // This handles reconnection to a stale session that was hibernated
-    const otherJoinedClients = this.ctx.getWebSockets().filter((s) => {
-      if (s === ws) return false // Exclude self
+    const otherJoinedClients = this.here(ws).filter((s) => {
       const att = s.deserializeAttachment() as WSAttachment
       return att?.joined
     })
@@ -600,8 +670,7 @@ export class Synchronizer extends DurableObject<Env> {
       if (fault) {
         // Clients that are in and answering: they hold the session's state as it really is. (A connection the
         // runtime still lists after we closed it for saying nothing is nobody.)
-        const lively = this.ctx.getWebSockets().filter((s) => {
-          if (s === ws) return false
+        const lively = this.here(ws).filter((s) => {
           const att = s.deserializeAttachment() as WSAttachment | null
           return att?.active === true && Date.now() - att.lastSeen < DISCONNECT_THRESHOLD_MS
         }).length
@@ -697,7 +766,7 @@ export class Synchronizer extends DurableObject<Env> {
 
     // Track session in KV for manager UI visibility
     // This is fire-and-forget - don't block the JOIN response
-    const activeCount = this.ctx.getWebSockets().filter((s) => (s.deserializeAttachment() as WSAttachment)?.active).length
+    const activeCount = this.here().filter((s) => (s.deserializeAttachment() as WSAttachment)?.active).length
     if (isEffectivelyFirstClient) this.trackSession(activeCount || 1, args.appId as string | undefined)
     else if (this.trackedInKV) this.updateSessionTracking(activeCount + 1) // Update tracking when additional clients join, +1 because this client just became active
 
@@ -725,7 +794,7 @@ export class Synchronizer extends DurableObject<Env> {
     if (!this.state) return
     if (joined.length === 0 && left.length === 0) return
 
-    const sockets = this.ctx.getWebSockets()
+    const sockets = this.here()
     // Count only ACTIVE clients (have received SYNC) - matches original reflector
     // In original reflector: activeClients = [...clients].filter(each => each.active)
     const activeClients = sockets.filter((s) => {
@@ -781,11 +850,7 @@ export class Synchronizer extends DurableObject<Env> {
       } catch (err) {
         const att = ws.deserializeAttachment() as WSAttachment
         console.error(`[${this.sessionId}] USERS send error (client ${att?.clientId}):`, err)
-        try {
-          ws.close(1011, 'send failed')
-        } catch {
-          /* already closing */
-        }
+        this.letGo(ws, 1011, 'send failed')
       }
     }
 
@@ -1219,7 +1284,7 @@ export class Synchronizer extends DurableObject<Env> {
       // Count only active clients (matches original reflector's island.clients.size)
       // Original comment: "we could ignore clients that are not active, but with TALLY_INTERVAL of 1000ms
       // it's painless to give them all a chance"
-      const sockets = this.ctx.getWebSockets()
+      const sockets = this.here()
       const activeClientCount = sockets.filter((s) => {
         const att = s.deserializeAttachment() as WSAttachment
         return att?.active === true
@@ -1482,7 +1547,7 @@ export class Synchronizer extends DurableObject<Env> {
     this.ticking = true
 
     try {
-      const sockets = this.ctx.getWebSockets()
+      const sockets = this.here()
       if (sockets.length === 0) {
         this.stopTickLoop()
         return
@@ -1499,13 +1564,14 @@ export class Synchronizer extends DurableObject<Env> {
           const inactivity = currentTime - attachment.lastSeen
           if (inactivity > DISCONNECT_THRESHOLD_MS) {
             console.log(`[${this.sessionId}] Disconnecting unresponsive client ${attachment.clientId} (inactive ${inactivity}ms)`)
-            ws.close(CLOSE_REASONS.UNRESPONSIVE[0], CLOSE_REASONS.UNRESPONSIVE[1])
+            this.letGo(ws, CLOSE_REASONS.UNRESPONSIVE[0], CLOSE_REASONS.UNRESPONSIVE[1])
           } else if (inactivity > PING_THRESHOLD_MS) {
             const pingMsg = { id: this.sessionId, action: 'PING', args: currentTime }
             ws.send(JSON.stringify(pingMsg))
           }
         } catch (err) {
           console.error(`[${this.sessionId}] Error checking client activity:`, err)
+          this.letGo(ws, 1011, 'send failed')
         }
       }
 
@@ -1515,6 +1581,7 @@ export class Synchronizer extends DurableObject<Env> {
       // Tick: advance time and broadcast (matches original reflector TICK function)
       if (this.state) {
         const sendingTicksTo = (ws: WebSocket): boolean => {
+          if (this.letGoOf.has(ws)) return false
           const att = ws.deserializeAttachment() as WSAttachment
           return att?.active === true && ws.readyState === WebSocket.OPEN
         }
@@ -1535,6 +1602,7 @@ export class Synchronizer extends DurableObject<Env> {
               if (sendingTicksTo(ws)) ws.send(tickMsg)
             } catch (err) {
               console.error(`[${this.sessionId}] Error sending tick:`, err)
+              this.letGo(ws, 1011, 'send failed')
             }
           })
 
@@ -1550,7 +1618,7 @@ export class Synchronizer extends DurableObject<Env> {
       }
 
       // Update session tracking periodically (keeps session visible in manager UI)
-      if (this.trackedInKV) this.updateSessionTracking(sockets.length)
+      if (this.trackedInKV) this.updateSessionTracking(this.here().length)
 
       // Prune old snapshots periodically
       if (this.storage && currentTime - this.lastSnapshotPrune > SNAPSHOT_PRUNE_INTERVAL_MS) {
@@ -1575,7 +1643,7 @@ export class Synchronizer extends DurableObject<Env> {
    * 2. Safety net: if the DO was forcefully evicted and reconstituted, restart the tick loop
    */
   async alarm(): Promise<void> {
-    const sockets = this.ctx.getWebSockets()
+    const sockets = this.here()
     if (sockets.length === 0) {
       // No clients - session timed out
       console.log(`[${this.sessionId}] Session timed out - preserving state for reconnection (${this.state?.messages.length || 0} messages buffered)`)
@@ -1600,7 +1668,7 @@ export class Synchronizer extends DurableObject<Env> {
     // Match original reflector: only send to active clients (each.active && each.safeSend)
     // Non-active clients (still in SYNC phase) must not receive sequenced messages
     // because they get the complete buffer via SYNC
-    for (const ws of this.ctx.getWebSockets()) {
+    for (const ws of this.here()) {
       try {
         const attachment = ws.deserializeAttachment() as WSAttachment | null
         if (!attachment?.active) continue // Only send to active clients (matches original reflector)
@@ -1610,11 +1678,7 @@ export class Synchronizer extends DurableObject<Env> {
         // Match original reflector's safeSend: silently skip if not connected
         // Log for debugging but don't abort — remaining clients must still receive the message
         console.error(`[${this.sessionId}] Broadcast send error (client ${(ws.deserializeAttachment() as WSAttachment)?.clientId}):`, err)
-        try {
-          ws.close(1011, 'send failed')
-        } catch {
-          /* already closing */
-        }
+        this.letGo(ws, 1011, 'send failed')
       }
     }
   }
@@ -1796,7 +1860,7 @@ export class Synchronizer extends DurableObject<Env> {
    * The leader is the first client that became active (oldest joinedAt among active clients)
    */
   private getActiveClientData(): Array<{ clientId: string; colo: string; joinedAt: number }> {
-    const sockets = this.ctx.getWebSockets()
+    const sockets = this.here()
     const clients: Array<{ clientId: string; colo: string; joinedAt: number }> = []
     for (const ws of sockets) {
       const att = ws.deserializeAttachment() as WSAttachment
@@ -1828,7 +1892,7 @@ export class Synchronizer extends DurableObject<Env> {
    * Note: Even when session is inactive (state=null), snapshots may still exist in R2
    */
   private async getSessionInfo(): Promise<Record<string, unknown>> {
-    const sockets = this.ctx.getWebSockets()
+    const sockets = this.here()
     const clients: Array<Record<string, unknown>> = []
 
     for (const ws of sockets) {

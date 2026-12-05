@@ -7,7 +7,7 @@ function makeDo(sockets = 0) {
   const ctx = {
     blockConcurrencyWhile: (fn: () => Promise<void>) => fn(),
     storage: { get: async () => undefined, put: async () => {} },
-    getWebSockets: () => Array.from({ length: sockets }, () => ({})),
+    getWebSockets: () => Array.from({ length: sockets }, () => ({ readyState: 1, deserializeAttachment: () => null })),
     id: { toString: () => 'do-id' },
   }
   const env = { MAX_CLIENTS_PER_SESSION: '100' } as unknown as Env

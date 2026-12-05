@@ -44,6 +44,11 @@ export interface WSAttachment {
   joined: boolean
   active: boolean // Set true AFTER SYNC sent
   colo?: string // Edge datacenter code (e.g., 'AMS', 'FRA', 'SFO')
+  /**
+   * Let go by the synchronizer (`letGo`: it stopped answering, a send to it failed, or it errored). It has left the
+   * room, but the runtime may go on listing it until its peer answers the close, which a frozen peer never does.
+   */
+  gone?: boolean
 }
 
 // ============================================================================

@@ -15,6 +15,11 @@ export class FakeSocket {
   closed: { code?: number; reason?: string } | null = null
   /** A connection that is gone but still listed: every send throws. */
   dead = false
+  /** A peer that stopped answering (a frozen tab): sends still go into its buffer until it is closed, and it never
+   * answers the close, so the runtime goes on listing it. */
+  frozen = false
+  /** Closed by the synchronizer, the peer never answering: still listed. */
+  closing: { code?: number; reason?: string } | null = null
   readyState = 1
   serializeAttachment(a: any) {
     this.attachment = JSON.parse(JSON.stringify(a))
@@ -23,11 +28,17 @@ export class FakeSocket {
     return this.attachment ? JSON.parse(JSON.stringify(this.attachment)) : null
   }
   send(s: string) {
-    if (this.dead || this.closed) throw new TypeError('WebSocket send() after close')
+    if (this.dead || this.closed || this.closing) throw new TypeError('WebSocket send() after close')
     this.frames.push(JSON.parse(s))
   }
   close(code?: number, reason?: string) {
     if (this.dead) return // a dead peer never finishes the close: the socket stays listed
+    if (this.frozen) {
+      // the close is sent; the peer never answers it: listed, closing, for as long as the object lives
+      this.closing ??= { code, reason }
+      this.readyState = 2
+      return
+    }
     this.closed = { code, reason }
     this.readyState = 3
   }
@@ -74,7 +85,12 @@ export async function makeRoom(env: Record<string, unknown> = {}): Promise<Room>
         return n
       },
       list: async ({ prefix }: { prefix: string }) =>
-        new Map([...stored.entries()].filter(([k]) => k.startsWith(prefix)).sort(([a], [b]) => (a < b ? -1 : 1)).map(([k, v]) => [k, JSON.parse(v)])),
+        new Map(
+          [...stored.entries()]
+            .filter(([k]) => k.startsWith(prefix))
+            .sort(([a], [b]) => (a < b ? -1 : 1))
+            .map(([k, v]) => [k, JSON.parse(v)])
+        ),
       setAlarm: async () => {},
       deleteAlarm: async () => {},
     },
@@ -112,8 +128,10 @@ export async function makeRoom(env: Record<string, unknown> = {}): Promise<Room>
     await room.sync.webSocketMessage(ws, JSON.stringify({ action: 'SEND', args: [0, 0, payload] }))
   }
   room.drop = async (ws: FakeSocket, code = 1006) => {
-    ws.closed = { code }
+    // workerd still lists the connection whose close it hands over, and drops it after
     await room.sync.webSocketClose(ws, code, 'gone')
+    ws.closed = { code }
+    ws.readyState = 3
   }
   room.flush = async (ms = 250) => {
     await vi.advanceTimersByTimeAsync(ms)
@@ -184,14 +202,15 @@ export class StrictClient {
         let messages: any[][] = a.messages
         const first = messages[0]
         const P = a.snapshotSeq !== undefined ? a.snapshotSeq : first ? first[1] : a.seq
-        const le = (x: number, y: number) => x === y || ((y - x) >>> 0) < 0x80000000
+        const le = (x: number, y: number) => x === y || (y - x) >>> 0 < 0x80000000
         // the client's own rule, term for term: the same timeline, its number inside what the SYNC covers, and the
         // SYNC's time not before the latest time it was told
-        let seamless = this.seq !== null && !!a.timeline && a.timeline === this.timeline && le(P, this.seq) && le(this.seq, a.seq) && a.time >= this.reflectorTime
+        let seamless =
+          this.seq !== null && !!a.timeline && a.timeline === this.timeline && le(P, this.seq) && le(this.seq, a.seq) && a.time >= this.reflectorTime
         this.lastSync = seamless ? 'seamless' : 'reboot'
         if (seamless) {
           let skip = 0
-          if (first && le(first[1], this.seq!)) skip = ((this.seq! - first[1] + 1) >>> 0)
+          if (first && le(first[1], this.seq!)) skip = (this.seq! - first[1] + 1) >>> 0
           messages = messages.slice(skip)
         } else {
           // install: a snapshot's own number, else a new model
